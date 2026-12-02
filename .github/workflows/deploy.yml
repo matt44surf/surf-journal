@@ -5,6 +5,8 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  schedule:
+    - cron: '*/30 * * * *'
 
 permissions:
   contents: read
@@ -29,6 +31,9 @@ jobs:
 
       - name: Install dependencies
         run: npm install
+
+      - name: Fetch latest NOAA buoy observations
+        run: node scripts/fetch-buoys.mjs
 
       - name: Build
         run: npm run build
