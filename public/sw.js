@@ -1,4 +1,4 @@
-const CACHE_NAME = 'surf-journal-shell-v2';
+const CACHE_NAME = 'surf-journal-shell-v3';
 const APP_SHELL = ['./', './index.html', './manifest.webmanifest'];
 
 self.addEventListener('install', (event) => {
@@ -17,6 +17,19 @@ self.addEventListener('fetch', (event) => {
   const request = event.request;
   const url = new URL(request.url);
   if (request.method !== 'GET' || url.origin !== self.location.origin) return;
+
+  // Always try the newest same-origin buoy snapshot first; retain the
+  // last successful copy for offline use.
+  if (url.pathname.endsWith('/buoy-data.json')) {
+    event.respondWith(fetch(request).then((response) => {
+      if (response.ok) {
+        const copy = response.clone();
+        caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+      }
+      return response;
+    }).catch(() => caches.match(request)));
+    return;
+  }
 
   if (request.mode === 'navigate') {
     event.respondWith(fetch(request).then((response) => {

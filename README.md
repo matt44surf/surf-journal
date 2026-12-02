@@ -54,3 +54,8 @@ This repository is configured for `https://matt44surf.github.io/surf-journal/`.
 4. Open the Home Screen app once online, then test airplane mode/offline use.
 
 The first load and NOAA tide refresh require an internet connection. Session entry and viewing previously loaded journal data work offline after the app shell has been cached.
+
+
+## Automatic NOAA buoy refresh
+
+GitHub Actions retrieves the four configured NDBC station `.spec` and `.txt` feeds every 30 minutes and publishes a same-origin `buoy-data.json` snapshot with the site. The app reads that snapshot, avoiding browser cross-origin restrictions on direct NDBC requests. The service worker uses network-first caching for the snapshot and falls back to the last cached copy offline. Observation timestamps remain the NOAA observation time; the snapshot generation time is separate.

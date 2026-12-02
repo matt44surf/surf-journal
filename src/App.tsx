@@ -28,6 +28,7 @@ type BuoySnapshot = {
   windSpeedKt: number | null;
   windDirection: string;
   waterTempF: number | null;
+  swellFieldsArePrimary?: boolean;
 };
 type Session = {
   id: string;
@@ -181,6 +182,7 @@ function parseNdbcMet(text: string) {
     observedAt: ndbcTimestamp(c.slice(0, 5)),
     waveHeightFt: numeric(c[8]) == null ? null : numeric(c[8])! * 3.28084,
     dominantPeriodSec: numeric(c[9]),
+    averagePeriodSec: numeric(c[10]),
     meanWaveDirection: compassFromDegrees(numeric(c[11])),
     windSpeedKt: windMs == null ? null : windMs * 1.94384,
     windDirection: compassFromDegrees(numeric(c[5])),
@@ -188,35 +190,44 @@ function parseNdbcMet(text: string) {
   };
 }
 async function fetchBuoy(station: BuoyStation): Promise<BuoySnapshot> {
-  const base = `https://www.ndbc.noaa.gov/data/realtime2/${station.id}`;
-  const [specResult, metResult] = await Promise.allSettled([
-    fetch(`${base}.spec`, { cache: "no-store" }),
-    fetch(`${base}.txt`, { cache: "no-store" }),
-  ]);
-  const specResponse = specResult.status === "fulfilled" ? specResult.value : null;
-  const metResponse = metResult.status === "fulfilled" ? metResult.value : null;
-  if (!specResponse?.ok && !metResponse?.ok) throw new Error("Buoy data is unavailable.");
-  const [specText, metText] = await Promise.all([
-    specResponse?.ok ? specResponse.text() : Promise.resolve(""),
-    metResponse?.ok ? metResponse.text() : Promise.resolve(""),
-  ]);
-  const spec = parseNdbcSpec(specText);
-  const met = parseNdbcMet(metText);
+  // GitHub Actions retrieves NOAA's public feeds and publishes a same-origin
+  // snapshot. This avoids browser CORS restrictions on direct NDBC requests.
+  const response = await fetch(`${import.meta.env.BASE_URL}buoy-data.json`, { cache: "no-store" });
+  if (!response.ok) throw new Error("The NOAA buoy snapshot is unavailable.");
+  const payload = await response.json() as {
+    generatedAt: string;
+    stations: Record<string, { stationName: string; spec: string; met: string }>;
+  };
+  const record = payload.stations?.[station.id];
+  if (!record) throw new Error("No NOAA feed is available for this station.");
+  const spec = parseNdbcSpec(record.spec || "");
+  const met = parseNdbcMet(record.met || "");
   if (!spec && !met) throw new Error("No recent observations were returned.");
-  const observedAt = spec?.observedAt || met!.observedAt;
+
+  // Some stations update their detailed swell summary less often than their
+  // standard met feed. Do not present an old swell summary as current.
+  const specTime = spec ? new Date(spec.observedAt).getTime() : 0;
+  const metTime = met ? new Date(met.observedAt).getTime() : 0;
+  const newestIsSpec = !!spec && (!met || specTime >= metTime);
+  const swellFieldsArePrimary = !!spec && (!met || metTime - specTime <= 90 * 60 * 1000);
+  const observedAt = newestIsSpec ? spec!.observedAt : met!.observedAt;
+
   return {
-    stationId: station.id, stationName: station.name, observedAt, fetchedAt: new Date().toISOString(),
-    waveHeightFt: spec?.waveHeightFt ?? met?.waveHeightFt ?? null,
-    swellHeightFt: spec?.swellHeightFt ?? null,
-    swellPeriodSec: spec?.swellPeriodSec ?? met?.dominantPeriodSec ?? null,
-    swellDirection: spec?.swellDirection || met?.meanWaveDirection || "",
-    averagePeriodSec: spec?.averagePeriodSec ?? null,
+    stationId: station.id,
+    stationName: record.stationName || station.name,
+    observedAt,
+    fetchedAt: payload.generatedAt || new Date().toISOString(),
+    waveHeightFt: newestIsSpec ? spec!.waveHeightFt : met?.waveHeightFt ?? null,
+    swellHeightFt: swellFieldsArePrimary ? spec!.swellHeightFt : null,
+    swellPeriodSec: swellFieldsArePrimary ? spec!.swellPeriodSec : met?.dominantPeriodSec ?? null,
+    swellDirection: (swellFieldsArePrimary ? spec!.swellDirection : met?.meanWaveDirection) || "",
+    averagePeriodSec: newestIsSpec ? spec?.averagePeriodSec ?? met?.averagePeriodSec ?? null : met?.averagePeriodSec ?? null,
     windSpeedKt: met?.windSpeedKt ?? null,
     windDirection: met?.windDirection || "",
     waterTempF: met?.waterTempF ?? null,
+    swellFieldsArePrimary,
   };
 }
-
 async function fetchTide(station: TideStation): Promise<TideSnapshot> {
   const now = new Date();
   const end = new Date(now.getTime() + 24 * 60 * 60 * 1000);
@@ -306,10 +317,10 @@ function App() {
       if (!active) return;
       setBuoy(value);
       localStorage.setItem(cacheKey, JSON.stringify(value));
-      setBuoyStatus("Live NDBC observation");
+      setBuoyStatus("NOAA snapshot · refreshed about every 30 minutes");
     }).catch(() => {
       if (!active) return;
-      setBuoyStatus(cachedText ? "Live feed unavailable · showing saved observation" : "Buoy feed unavailable · manual entry is still available");
+      setBuoyStatus(cachedText ? "NOAA refresh unavailable · showing saved observation" : "NOAA snapshot unavailable · manual entry is still available");
     });
     return () => { active = false; };
   }, [selectedSpot.buoy.id, buoyRefresh]);
@@ -333,8 +344,8 @@ function App() {
       rating: String(data.get("rating") || "Good"),
       notes: String(data.get("notes") || ""),
       primarySwell: {
-        direction: String(data.get("primaryDirection") || selectedBuoy?.swellDirection || ""),
-        period: String(data.get("primaryPeriod") || selectedBuoy?.swellPeriodSec || ""),
+        direction: String(data.get("primaryDirection") || (selectedBuoy?.swellFieldsArePrimary !== false ? selectedBuoy?.swellDirection : "") || ""),
+        period: String(data.get("primaryPeriod") || (selectedBuoy?.swellFieldsArePrimary !== false ? selectedBuoy?.swellPeriodSec : "") || ""),
         height: String(data.get("primaryHeight") || selectedBuoy?.swellHeightFt?.toFixed(1) || ""),
       },
       secondarySwell: {
@@ -429,8 +440,8 @@ function App() {
               {buoy ? <>
                 <div className="mt-3 grid grid-cols-2 gap-3">
                   <div className="rounded-2xl bg-[#f3f5f0] p-3"><p className="text-[10px] text-[#899185]">OFFSHORE WAVE HEIGHT</p><p className="mt-1 text-xl font-semibold">{buoy.waveHeightFt == null ? "—" : `${buoy.waveHeightFt.toFixed(1)} ft`}</p></div>
-                  <div className="rounded-2xl bg-[#f3f5f0] p-3"><p className="text-[10px] text-[#899185]">SWELL PERIOD</p><p className="mt-1 text-xl font-semibold">{buoy.swellPeriodSec == null ? "—" : `${buoy.swellPeriodSec.toFixed(1)} sec`}</p></div>
-                  <div className="rounded-2xl bg-[#f3f5f0] p-3"><p className="text-[10px] text-[#899185]">SWELL DIRECTION</p><p className="mt-1 text-xl font-semibold">{buoy.swellDirection || "—"}</p></div>
+                  <div className="rounded-2xl bg-[#f3f5f0] p-3"><p className="text-[10px] text-[#899185]">{buoy.swellFieldsArePrimary === false ? "DOMINANT WAVE PERIOD" : "SWELL PERIOD"}</p><p className="mt-1 text-xl font-semibold">{buoy.swellPeriodSec == null ? "—" : `${buoy.swellPeriodSec.toFixed(1)} sec`}</p></div>
+                  <div className="rounded-2xl bg-[#f3f5f0] p-3"><p className="text-[10px] text-[#899185]">{buoy.swellFieldsArePrimary === false ? "DOMINANT WAVE DIRECTION" : "SWELL DIRECTION"}</p><p className="mt-1 text-xl font-semibold">{buoy.swellDirection || "—"}</p></div>
                   <div className="rounded-2xl bg-[#f3f5f0] p-3"><p className="text-[10px] text-[#899185]">SWELL HEIGHT</p><p className="mt-1 text-xl font-semibold">{buoy.swellHeightFt == null ? "—" : `${buoy.swellHeightFt.toFixed(1)} ft`}</p></div>
                   <div className="rounded-2xl bg-[#f3f5f0] p-3"><p className="text-[10px] text-[#899185]">AVERAGE PERIOD</p><p className="mt-1 text-xl font-semibold">{buoy.averagePeriodSec == null ? "—" : `${buoy.averagePeriodSec.toFixed(1)} sec`}</p></div>
                   <div className="rounded-2xl bg-[#f3f5f0] p-3"><p className="text-[10px] text-[#899185]">WIND</p><p className="mt-1 text-xl font-semibold">{buoy.windSpeedKt == null ? "—" : `${buoy.windSpeedKt.toFixed(1)} kt`}</p><p className="text-xs text-[#7e8679]">{buoy.windDirection || "Not reported"}</p></div>
@@ -477,7 +488,7 @@ function App() {
             </div>
             <div className="mt-4 rounded-xl bg-white px-3 py-3 text-[11px] leading-5 text-[#7c8676]">{buoy ? `Automatic reference: ${buoy.stationName} (${buoy.stationId}), observed ${dateLabel(buoy.observedAt)}. Values below can be edited; blank fields will use the buoy reading when available.` : "No live buoy reading available. Manual entry remains available."}</div>
             <div className="mt-5 rounded-2xl bg-[#eef2e9] p-4"><h3 className="text-sm font-semibold">Swell details</h3><p className="mb-3 mt-1 text-[11px] text-[#7c8676]">Record swell direction and period. Height is optional and should be treated as offshore context, not exact breaking-wave height.</p>
-              <div className="grid grid-cols-3 gap-2"><label><span className={labelClass}>Primary dir.</span><input name="primaryDirection" placeholder={buoy?.swellDirection ? `${buoy.swellDirection} (buoy)` : "e.g. WNW"} className={inputClass} /></label><label><span className={labelClass}>Period (sec)</span><input name="primaryPeriod" type="number" min="0" step="0.1" placeholder={buoy?.swellPeriodSec == null ? "12" : `${buoy.swellPeriodSec} (buoy)`} className={inputClass} /></label><label><span className={labelClass}>Height (ft)</span><input name="primaryHeight" type="number" min="0" step="0.1" placeholder={buoy?.swellHeightFt == null ? "—" : `${buoy.swellHeightFt.toFixed(1)} (buoy ft)`} className={inputClass} /></label></div>
+              <div className="grid grid-cols-3 gap-2"><label><span className={labelClass}>Primary dir.</span><input name="primaryDirection" placeholder={buoy?.swellFieldsArePrimary !== false && buoy?.swellDirection ? `${buoy.swellDirection} (buoy)` : "e.g. WNW"} className={inputClass} /></label><label><span className={labelClass}>Period (sec)</span><input name="primaryPeriod" type="number" min="0" step="0.1" placeholder={buoy?.swellFieldsArePrimary !== false && buoy?.swellPeriodSec != null ? `${buoy.swellPeriodSec} (buoy)` : "12"} className={inputClass} /></label><label><span className={labelClass}>Height (ft)</span><input name="primaryHeight" type="number" min="0" step="0.1" placeholder={buoy?.swellHeightFt == null ? "—" : `${buoy.swellHeightFt.toFixed(1)} (buoy ft)`} className={inputClass} /></label></div>
               <div className="mt-3 grid grid-cols-3 gap-2"><label><span className={labelClass}>Secondary dir.</span><input name="secondaryDirection" placeholder="e.g. S" className={inputClass} /></label><label><span className={labelClass}>Period (sec)</span><input name="secondaryPeriod" type="number" min="0" step="0.1" placeholder="—" className={inputClass} /></label><label><span className={labelClass}>Height (ft)</span><input name="secondaryHeight" type="number" min="0" step="0.1" placeholder="—" className={inputClass} /></label></div>
             </div>
             <div className="mt-4 grid grid-cols-2 gap-3"><label><span className={labelClass}>Wind direction</span><input name="windDirection" placeholder={buoy?.windDirection || "e.g. E"} className={inputClass} /></label><label><span className={labelClass}>Wind speed (kt)</span><input name="windSpeed" type="number" min="0" step="0.1" placeholder={buoy?.windSpeedKt == null ? "—" : buoy.windSpeedKt.toFixed(1)} className={inputClass} /></label></div>
@@ -499,7 +510,7 @@ function SessionCard({ session }: { session: Session }) {
     <div className="flex items-start justify-between gap-3"><div><p className="text-[10px] font-semibold uppercase tracking-wide text-[#92988e]">{dateLabel(session.surfedAt)}</p><h3 className="mt-1 font-semibold">{session.spot}</h3></div><span className="rounded-full bg-[#eef2e9] px-3 py-1 text-xs font-semibold text-[#56684f]">{session.rating}</span></div>
     <p className="mt-2 text-xs text-[#858a81]">{session.duration} min{session.waves == null ? "" : ` · ${session.waves} waves`}{session.board ? ` · ${session.board}` : ""}</p>
     {(p.direction || p.period || p.height) && <p className="mt-2 text-xs text-[#65735f]">Primary swell: {[p.direction, p.period && `${p.period}s`, p.height && `${p.height}ft (offshore)`].filter(Boolean).join(" · ")}</p>}
-    {session.buoy && <p className="mt-1 text-xs text-[#65735f]">NDBC {session.buoy.stationId}: {session.buoy.waveHeightFt == null ? "wave height unavailable" : `${session.buoy.waveHeightFt.toFixed(1)}ft offshore`}{session.buoy.swellDirection ? ` · ${session.buoy.swellDirection}` : ""}{session.buoy.swellPeriodSec == null ? "" : ` · ${session.buoy.swellPeriodSec.toFixed(1)}s swell`}{session.buoy.swellHeightFt == null ? "" : ` · ${session.buoy.swellHeightFt.toFixed(1)}ft swell`} · observed {dateLabel(session.buoy.observedAt)}</p>}
+    {session.buoy && <p className="mt-1 text-xs text-[#65735f]">NDBC {session.buoy.stationId}: {session.buoy.waveHeightFt == null ? "wave height unavailable" : `${session.buoy.waveHeightFt.toFixed(1)}ft offshore`}{session.buoy.swellDirection ? ` · ${session.buoy.swellDirection}${session.buoy.swellFieldsArePrimary === false ? " dominant wave" : ""}` : ""}{session.buoy.swellPeriodSec == null ? "" : ` · ${session.buoy.swellPeriodSec.toFixed(1)}s swell`}{session.buoy.swellHeightFt == null ? "" : ` · ${session.buoy.swellHeightFt.toFixed(1)}ft swell`} · observed {dateLabel(session.buoy.observedAt)}</p>}
     {session.tide && <p className="mt-1 text-xs text-[#65735f]">Tide: {session.tide.heightFt?.toFixed(2)} ft · {session.tide.trend} · NOAA {session.tide.stationId}</p>}
     {session.notes && <p className="mt-3 whitespace-pre-wrap text-sm leading-5 text-[#6f776c]">{session.notes}</p>}
   </article>;
